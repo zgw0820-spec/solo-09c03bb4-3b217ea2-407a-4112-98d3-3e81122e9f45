@@ -1,0 +1,14 @@
+services:
+  ci-agent:
+    build: .
+    image: backup-agent-ci:local
+    container_name: backup-agent-ci
+    ports:
+      - "8000:8000"
+    environment:
+      # 进程位上限（服务替身与用例进程共用）
+      CI_SLOTS: "3"
+      # 替身启动/退出耗时（毫秒），用于模拟真实依赖的就绪与回收过程
+      CI_STARTUP_DELAY_MS: "300"
+      CI_SHUTDOWN_DELAY_MS: "150"
+    restart: unless-stopped

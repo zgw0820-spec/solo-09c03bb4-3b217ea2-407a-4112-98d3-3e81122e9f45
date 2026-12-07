@@ -2,6 +2,8 @@
 
 - POST /batches：实跑一批调用方选中的内置用例（一次只跑一批，冲突返回 409），
   同步等待批次结束并回包逐条结果、各服务启动次数、进程占用峰值；
+  可选 samples 按用例编号为 backup_object 指定同名不同内容的样例文件，
+  样例用例使用专属替身实例，与其他用例读写隔离；
 - GET  /cases：内置用例与替身服务清单；
 - GET  /status：当前进程位占用快照（批次运行中可观察）；
 - GET  /batches/{id}：历史批次回包。
@@ -9,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 
@@ -49,6 +52,8 @@ def list_cases():
             for n, c in BUILTIN_CASES.items()
         ],
         "slots_limit": SLOTS,
+        "samples": "POST /batches 可带 samples: [{case, name, content_b64}]，"
+                   "按用例编号为 backup_object 指定样例文件（专属替身、读写隔离）",
     }
 
 
@@ -66,6 +71,11 @@ async def run_batch(req: BatchRequest):
             batch_timeout_ms=req.batch_timeout_ms,
             startup_delay_ms=STARTUP_DELAY_MS,
             shutdown_delay_ms=SHUTDOWN_DELAY_MS,
+            samples=[
+                {"case": s.case, "name": s.name,
+                 "content": base64.b64decode(s.content_b64)}
+                for s in req.samples
+            ],
         )
         _current = runner
         try:

@@ -30,7 +30,21 @@ curl -s -X POST "$BASE/batches" -H 'Content-Type: application/json' -d '{
 }' | pp
 
 echo
-echo '== 5. 并发冲突：一次只跑一批，第二个请求应得 409 =='
+echo '== 5. 样例混跑：同名不同内容的 backup_object 样例 + 普通用例 =='
+echo '   用例 #1/#3 备份同名文件 same-name.dat（内容不同），#5 为普通 backup_object'
+curl -s -X POST "$BASE/batches" -H 'Content-Type: application/json' -d '{
+  "cases": ["backup_object", "storage_roundtrip", "backup_object",
+            "source_listing", "backup_object"],
+  "samples": [
+    {"case": 1, "name": "same-name.dat",
+     "content_b64": "cmVwb3J0LXYxOiBoZWxsbyBiYWNrdXAK"},
+    {"case": 3, "name": "same-name.dat",
+     "content_b64": "cmVwb3J0LXYyOiBUT1RBTExZIERJRkZFUkVOVCBwYXlsb2FkCg=="}
+  ]
+}' | pp
+
+echo
+echo '== 6. 并发冲突：一次只跑一批，第二个请求应得 409 =='
 curl -s -X POST "$BASE/batches" -H 'Content-Type: application/json' -d '{
   "cases": ["slow_sync", "storage_roundtrip"]
 }' > /tmp/ci-batch-1.json &
@@ -47,5 +61,5 @@ echo '-- 第一个批次结果 --'
 pp < /tmp/ci-batch-1.json
 
 echo
-echo '== 6. 历史批次 =='
+echo '== 7. 历史批次 =='
 curl -s "$BASE/batches" | pp

@@ -9,10 +9,18 @@
 - 服务就绪超时或意外退出 => 该服务本批标记失败，尚未结束且依赖它的用例
   记为 dependency_failed，其余用例照常运行；
 - 批次结束后回收全部服务，回包给出逐条结果、各服务启动次数、进程占用峰值。
+
+样例用例（backup_object + samples）：每条样例用例独占一对替身实例
+（source#<编号> / storage#<编号>），源站只放该样例文件、存储初始为空，
+样例之间及样例与普通用例的读写因此互不干扰。专属实例与普通服务一样
+受进程位约束：空闲时可被回收，待跑用例需要时按原样例参数重新拉起；
+故障注入按服务类型（kind）同时作用于共享实例与专属实例。
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import sys
@@ -41,6 +49,8 @@ class ServiceInst:
     """一个替身服务实例的生命周期（proc 非 None 即占用 1 个进程位）。"""
 
     name: str
+    kind: str = ""                     # 替身类型（source/storage/receipt）；共享实例 kind==name
+    objects: dict[str, bytes] | None = None  # 样例源站的专属数据集（随每次启动传给替身）
     proc: asyncio.subprocess.Process | None = None
     url: str | None = None
     ready: bool = False
@@ -50,6 +60,10 @@ class ServiceInst:
     last_used: float = 0.0        # 最近一次被用例使用（monotonic），用于 LRU 回收
     not_ready_fault: bool = False
     crash_after_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.kind:
+            self.kind = self.name
 
     @property
     def state(self) -> str:
@@ -72,6 +86,8 @@ class CaseInst:
     detail: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
+    sample: dict | None = None         # 请求的样例：name / bytes / sha256
+    sample_result: dict | None = None  # 工作进程回报的源站读取/存储读回事实
 
 
 class BatchRunner:
@@ -84,6 +100,7 @@ class BatchRunner:
         batch_timeout_ms: int = 60000,
         startup_delay_ms: int = 300,
         shutdown_delay_ms: int = 150,
+        samples: list[dict] | None = None,
     ) -> None:
         self.batch_id = uuid.uuid4().hex[:12]
         self.slots_limit = slots
@@ -93,16 +110,45 @@ class BatchRunner:
         self.shutdown_delay_ms = shutdown_delay_ms
 
         self.services: dict[str, ServiceInst] = {name: ServiceInst(name) for name in SERVICES}
+
+        # 样例用例的专属替身：source#<编号> 只放该样例文件，storage#<编号> 初始为空。
+        # 实例随用例需要拉起，空闲可回收；重起时仍带原样例参数，待跑用例始终取得原样例。
+        samples_by_case = {s["case"]: s for s in samples or []}
+        for cid, s in samples_by_case.items():
+            src = ServiceInst(
+                name=f"source#{cid}", kind="source",
+                objects={s["name"]: s["content"]},
+            )
+            dst = ServiceInst(name=f"storage#{cid}", kind="storage")
+            self.services[src.name] = src
+            self.services[dst.name] = dst
+
+        # 故障注入按服务类型作用于全部实例（共享 + 样例专属）
         faults = faults or {}
         for name in faults.get("not_ready", []):
-            self.services[name].not_ready_fault = True
+            for s in self.services.values():
+                if s.kind == name:
+                    s.not_ready_fault = True
         for name, ms in faults.get("crash_after_ms", {}).items():
-            self.services[name].crash_after_ms = int(ms)
+            for s in self.services.values():
+                if s.kind == name:
+                    s.crash_after_ms = int(ms)
 
-        self.cases: list[CaseInst] = [
-            CaseInst(id=i + 1, name=n, deps=list(BUILTIN_CASES[n]["deps"]))
-            for i, n in enumerate(case_names)
-        ]
+        self.cases: list[CaseInst] = []
+        for i, n in enumerate(case_names):
+            cid = i + 1
+            sample = None
+            if cid in samples_by_case:
+                s = samples_by_case[cid]
+                deps = [f"source#{cid}", f"storage#{cid}"]
+                sample = {
+                    "name": s["name"],
+                    "bytes": len(s["content"]),
+                    "sha256": hashlib.sha256(s["content"]).hexdigest(),
+                }
+            else:
+                deps = list(BUILTIN_CASES[n]["deps"])
+            self.cases.append(CaseInst(id=cid, name=n, deps=deps, sample=sample))
 
         self._events: asyncio.Queue = asyncio.Queue()
         self._tasks: set[asyncio.Task] = set()
@@ -236,10 +282,14 @@ class BatchRunner:
 
     async def _spawn_service(self, s: ServiceInst) -> None:
         cmd = [
-            sys.executable, "-m", "app.standins", s.name,
+            sys.executable, "-m", "app.standins", s.kind,
             "--startup-delay-ms", str(self.startup_delay_ms),
             "--shutdown-delay-ms", str(self.shutdown_delay_ms),
         ]
+        if s.objects is not None:
+            # 样例源站：每次（重）启动都带上原样例数据
+            for oname, data in s.objects.items():
+                cmd += ["--object", f"{oname}={base64.b64encode(data).decode()}"]
         if s.not_ready_fault:
             cmd.append("--never-ready")
         if s.crash_after_ms > 0:
@@ -261,7 +311,15 @@ class BatchRunner:
     async def _spawn_case(self, c: CaseInst) -> None:
         cmd = [sys.executable, "-m", "app.case_worker", c.name]
         for d in c.deps:
-            cmd += ["--svc", f"{d}={self.services[d].url}"]
+            svc = self.services[d]
+            # 样例专属实例（source#3 等）映射回逻辑依赖名（source）传给工作进程
+            cmd += ["--svc", f"{svc.kind}={svc.url}"]
+        if c.sample is not None:
+            cmd += [
+                "--sample-name", c.sample["name"],
+                "--sample-sha256", c.sample["sha256"],
+                "--sample-bytes", str(c.sample["bytes"]),
+            ]
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=str(APP_ROOT),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -368,9 +426,10 @@ class BatchRunner:
                 self.services[d].last_used = c.finished_at
             if c.state != CASE_RUNNING:
                 return  # 已被标记为依赖故障/中止
-            status, detail = self._parse_case_result(out, err)
+            status, detail, sample_result = self._parse_case_result(out, err)
             if rc == 0 and status == CASE_PASSED:
                 c.state = CASE_PASSED
+                c.sample_result = sample_result
             else:
                 c.state = CASE_FAILED
             c.detail = detail
@@ -401,6 +460,7 @@ class BatchRunner:
 
     @staticmethod
     def _parse_case_result(out: bytes, err: bytes):
+        """解析工作进程的 RESULT 行，返回 (status, detail, sample_result)。"""
         text = (out or b"").decode(errors="replace")
         for line in reversed(text.strip().splitlines()):
             if line.startswith("RESULT "):
@@ -408,9 +468,14 @@ class BatchRunner:
                     payload = json.loads(line[len("RESULT "):])
                 except json.JSONDecodeError:
                     continue
-                return payload.get("status", CASE_FAILED), str(payload.get("detail", ""))[:300]
+                sample = payload.get("sample")
+                return (
+                    payload.get("status", CASE_FAILED),
+                    str(payload.get("detail", ""))[:300],
+                    sample if isinstance(sample, dict) else None,
+                )
         tail = ((err or b"").decode(errors="replace").strip().splitlines() or ["无输出"])[-1]
-        return CASE_FAILED, f"未输出 RESULT：{tail}"[:300]
+        return CASE_FAILED, f"未输出 RESULT：{tail}"[:300], None
 
     # ---------- 收尾 ----------
 
@@ -477,14 +542,21 @@ class BatchRunner:
             duration = None
             if c.started_at and c.finished_at:
                 duration = round((c.finished_at - c.started_at) * 1000)
-            cases.append({
+            entry = {
                 "id": c.id,
                 "name": c.name,
                 "deps": c.deps,
                 "status": c.state,
                 "detail": c.detail,
                 "duration_ms": duration,
-            })
+            }
+            if c.sample is not None:
+                # 样例用例：requested 为请求样例；成功时另附工作进程实查的
+                # 源站读取 / 存储读回事实（对象名、字节数、SHA-256）
+                entry["sample"] = {"requested": dict(c.sample)}
+                if c.sample_result:
+                    entry["sample"].update(c.sample_result)
+            cases.append(entry)
         summary: dict[str, int] = {}
         for c in self.cases:
             summary[c.state] = summary.get(c.state, 0) + 1

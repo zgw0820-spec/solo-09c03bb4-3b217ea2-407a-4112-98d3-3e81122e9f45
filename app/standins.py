@@ -4,17 +4,23 @@
 
     python -m app.standins <kind> [--startup-delay-ms N] [--shutdown-delay-ms N]
                                   [--never-ready] [--crash-after-ms N]
+                                  [--object NAME=BASE64 ...]
 
 行为约定（与调度器的进程位模型对应）：
 - 启动后先向 stdout 打印一行 ``PORT <port>`` 告知实际监听端口；
 - 随后进入启动延迟（此期间进程已占位但 /health 尚不可用）；
 - 收到 SIGTERM 后延迟 shutdown-delay 毫秒再退出（退出期间仍占位）；
 - --never-ready：/health 永远返回 503，用于演示“就绪超时”；
-- --crash-after-ms：运行 N 毫秒后自杀，用于演示“意外退出”。
+- --crash-after-ms：运行 N 毫秒后自杀，用于演示“意外退出”；
+- --object NAME=BASE64（仅 source，可重复）：用给定对象集替代内置数据集，
+  用于样例用例的专属源站——清单里只能看到这些对象；回收后重起时调度器
+  会带上同样的参数，待跑用例始终取得原样例。
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import signal
@@ -32,9 +38,11 @@ SOURCE_OBJECTS: dict[str, bytes] = {
 
 
 class _State:
-    def __init__(self, kind: str, never_ready: bool) -> None:
+    def __init__(self, kind: str, never_ready: bool, objects: dict[str, bytes] | None = None) -> None:
         self.kind = kind
         self.never_ready = never_ready
+        # 源站数据集：默认内置；样例源站用 --object 指定的专属集合
+        self.objects = SOURCE_OBJECTS if objects is None else objects
         self.lock = threading.Lock()
         self.storage: dict[str, bytes] = {}
         self.receipts: list[dict] = []
@@ -78,12 +86,12 @@ class _Handler(BaseHTTPRequestHandler):
         if st.kind == "source":
             if path == "/objects":
                 return self._json(200, {
-                    "objects": [{"name": k, "size": len(v)} for k, v in sorted(SOURCE_OBJECTS.items())]
+                    "objects": [{"name": k, "size": len(v)} for k, v in sorted(st.objects.items())]
                 })
             if path.startswith("/objects/"):
                 name = path[len("/objects/"):]
-                if name in SOURCE_OBJECTS:
-                    return self._send(200, SOURCE_OBJECTS[name])
+                if name in st.objects:
+                    return self._send(200, st.objects[name])
                 return self._json(404, {"error": "not-found"})
         elif st.kind == "storage":
             with st.lock:
@@ -136,10 +144,26 @@ def main(argv=None) -> int:
     parser.add_argument("--shutdown-delay-ms", type=int, default=150)
     parser.add_argument("--never-ready", action="store_true")
     parser.add_argument("--crash-after-ms", type=int, default=0)
+    parser.add_argument("--object", action="append", default=[], metavar="NAME=BASE64",
+                        help="源站专属对象（可重复）；给定后替代内置数据集")
     args = parser.parse_args(argv)
 
+    objects = None
+    if args.object:
+        if args.kind != "source":
+            parser.error("--object 仅适用于 source 替身")
+        objects = {}
+        for item in args.object:
+            name, sep, b64 = item.partition("=")
+            if not sep:
+                parser.error(f"--object 参数须为 NAME=BASE64: {item!r}")
+            try:
+                objects[name] = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                parser.error(f"--object 内容不是合法 Base64: {name!r}")
+
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    httpd.state = _State(args.kind, args.never_ready)  # type: ignore[attr-defined]
+    httpd.state = _State(args.kind, args.never_ready, objects)  # type: ignore[attr-defined]
     port = httpd.server_address[1]
     # 先上报端口，再进入启动延迟：占位但尚未就绪
     print(f"PORT {port}", flush=True)

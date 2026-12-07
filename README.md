@@ -5,6 +5,10 @@
 内置用例：一次只跑一批，调度器在进程位约束下自动起停/复用替身服务，批次结束
 后回包逐条结果、各服务启动次数与进程占用峰值。
 
+支持**样例用例**：按用例编号为 `backup_object` 指定一个文件名和 Base64 内容，
+在一批 CI 中演练同名、内容不同文件的备份。每条样例用例独占一对替身实例
+（`source#<编号>` / `storage#<编号>`），与其他样例、普通用例的读写完全隔离。
+
 ## 进程位模型
 
 - 进程位上限默认 3（`CI_SLOTS` 可调）。
@@ -42,6 +46,50 @@
 | `backup_with_receipt` | storage, receipt | 写存储后向回执端报备 |
 | `manifest_forward` | source, receipt | 源站清单转发回执端 |
 | `slow_sync` | source, storage | 大对象慢速同步（驻留更久，便于演示并发/故障） |
+
+## 样例用例（同名不同内容文件的备份演练）
+
+`POST /batches` 可带 `samples` 字段，按**用例编号**（1-based）为该位置的
+`backup_object` 用例指定样例文件：
+
+```json
+{
+  "cases": ["backup_object", "storage_roundtrip", "backup_object"],
+  "samples": [
+    {"case": 1, "name": "same-name.dat", "content_b64": "cmVwb3J0LXYxOiBoZWxsbyBiYWNrdXAK"},
+    {"case": 3, "name": "same-name.dat", "content_b64": "cmVwb3J0LXYyOiBUT1RBTExZIERJRkZFUkVOVCBwYXlsb2FkCg=="}
+  ]
+}
+```
+
+语义与隔离：
+
+- 每条样例用例独占一对替身实例 `source#<编号>` / `storage#<编号>`：
+  **源站清单只含指定文件**，**存储开跑时实查为空**，然后走原流程
+  （取对象 → 写入 `backup-<文件名>` → 读回逐字节校验）。
+- 样例之间、样例与普通用例之间读写互不干扰（专属实例 vs 共享实例）。
+- 专属替身与普通替身一样受进程位约束：可被其他用例腾位时**空闲回收**，
+  待跑用例需要时**带原样例参数重新拉起**（每次启动都通过 `--object` 传入
+  同一份数据），整批不停滞；`service_starts` 如实反映重启次数。
+- 故障注入按服务类型作用于全部实例：`not_ready: ["source"]` 会让
+  `source#3` 这类专属源站同样永不就绪，依赖它的样例用例记 `dependency_failed`。
+- 校验规则：样例只能挂在 `backup_object` 上、编号不可越界/重复、文件名须为
+  安全字符（字母数字开头，可含 `._-`，≤128 字符）、内容须为合法 Base64 且
+  解码后 ≤ 64 KiB；违反任一返回 422。
+
+报告：成功的样例用例在 `cases[].sample` 中按编号给出**实际**读写事实——
+
+```json
+{"id": 1, "name": "backup_object", "deps": ["source#1", "storage#1"], "status": "passed",
+ "sample": {
+   "requested":    {"name": "same-name.dat", "bytes": 24, "sha256": "d964d68d…"},
+   "source_read":  {"name": "same-name.dat", "bytes": 24, "sha256": "d964d68d…"},
+   "storage_read": {"name": "backup-same-name.dat", "bytes": 24, "sha256": "d964d68d…"}
+ }}
+```
+
+`source_read` / `storage_read` 分别为源站读取与存储读回实际得到的对象名、
+字节数、SHA-256；未通过的样例用例只带 `requested`。
 
 ## 启动
 
@@ -83,6 +131,18 @@ curl -s -X POST http://127.0.0.1:8000/batches -H 'Content-Type: application/json
   "faults": {"crash_after_ms": {"source": 800}}
 }' | python3 -m json.tool
 
+# 样例混跑：用例 #1/#3 备份同名文件 same-name.dat（内容不同），#5 为普通 backup_object
+curl -s -X POST http://127.0.0.1:8000/batches -H 'Content-Type: application/json' -d '{
+  "cases": ["backup_object", "storage_roundtrip", "backup_object",
+            "source_listing", "backup_object"],
+  "samples": [
+    {"case": 1, "name": "same-name.dat",
+     "content_b64": "cmVwb3J0LXYxOiBoZWxsbyBiYWNrdXAK"},
+    {"case": 3, "name": "same-name.dat",
+     "content_b64": "cmVwb3J0LXYyOiBUT1RBTExZIERJRkZFUkVOVCBwYXlsb2FkCg=="}
+  ]
+}' | python3 -m json.tool
+
 # 运行中查询进程位占用快照；并发提交第二批会得到 409
 curl -s http://127.0.0.1:8000/status | python3 -m json.tool
 
@@ -112,39 +172,46 @@ curl -s http://127.0.0.1:8000/batches | python3 -m json.tool
 
 ## 实测结果（本仓库提交前自测）
 
-- `python3 scripts/smoke.py`：**31/31 通过**，覆盖：
+- `python3 scripts/smoke.py`：**56/56 通过**，覆盖：
   - 7 条用例正常批次全 `passed`，峰值 3/3，服务启动 5 次 < 依赖引用 11 次（复用生效）；
   - `not_ready` 故障：2 条依赖用例 `dependency_failed`，其余 `passed`，失败服务仅启动 1 次；
   - `crash_after_ms` 故障：在跑的 `slow_sync` 与待跑的 `backup_object` 均 `dependency_failed`，
     `storage_roundtrip` 照常 `passed`；
   - 三服务两两组合的 6 条用例批次不停滞、全部通过（空闲服务回收生效）；
   - 并发提交第二批返回 409，运行中 `/status` 可见占用 ≤ 3；
-  - 未知用例/空批次/未知故障服务均 422。
-- 调度日志样例（7 用例批次，可见回收与逐条开跑）：
+  - **样例混跑**：同名 `same-name.dat`、内容不同的两条样例（#1/#3）与 3 条普通用例
+    同批全 `passed`；#1/#3 的 `sample.source_read`/`storage_read` 分别给出各自的
+    对象名、字节数与不同的 SHA-256，普通用例 #5 无 `sample` 字段、不受影响；
+  - **样例替身回收再起**：两条样例共 4 个专属替身 > 3 个进程位，`source#2` 被空闲
+    回收后带原样例重启（`starts=2`），用例 #2 仍取得原样例并通过；
+  - **样例依赖故障**：`not_ready: ["source"]` 使专属源站 `source#1` 永不就绪，
+    样例用例 `dependency_failed`，不依赖它的 `storage_roundtrip` 照常 `passed`；
+  - 未知用例/空批次/未知故障服务/样例挂错用例/编号越界/重复样例/非法 Base64/非法
+    文件名均 422。
+- 调度日志样例（两样例批次，可见专属替身的回收与带原样例重启）：
 
 ```text
-启动服务 source（第 1 次，占用 1/3 位）
-启动服务 storage（第 1 次，占用 2/3 位）
-启动服务 receipt（第 1 次，占用 3/3 位）
-服务 source 就绪 / 服务 storage 就绪 / 服务 receipt 就绪
-回收空闲服务 receipt 以释放进程位
-开跑用例 #1 source_listing（占用 3/3 位）-> passed
-开跑用例 #2 storage_roundtrip -> passed ...
+启动服务 source#1（第 1 次，占用 1/3 位）… 启动服务 source#2（第 1 次，占用 3/3 位）
+回收空闲服务 source#2 以释放进程位
+开跑用例 #1 backup_object（占用 3/3 位）-> passed
+启动服务 source#2（第 2 次，占用 3/3 位）   # 重起仍带原样例 --object
+回收空闲服务 source#1 / storage#1 以释放进程位
+开跑用例 #2 backup_object -> passed（source_read 为 recycled-b.bin 原样例）
 ```
 
 ## 目录结构
 
 ```
 app/
-  main.py         FastAPI 入口（POST /batches 一次一批，409 互斥）
-  scheduler.py    批次调度器：进程位、服务生命周期、回收与故障传播
-  standins.py     源站/对象存储/回执端替身（子进程，支持故障注入）
-  case_worker.py  用例工作进程（真实 HTTP 调用替身并输出 RESULT）
+  main.py         FastAPI 入口（POST /batches 一次一批，409 互斥；samples 解码转发）
+  scheduler.py    批次调度器：进程位、服务生命周期、回收与故障传播、样例专属实例
+  standins.py     源站/对象存储/回执端替身（子进程，支持故障注入与 --object 专属数据）
+  case_worker.py  用例工作进程（真实 HTTP 调用替身并输出 RESULT，样例回报读写事实）
   cases.py        内置用例/服务注册表
-  models.py       请求模型与校验
+  models.py       请求模型与校验（含 samples 交叉校验）
 scripts/
-  demo.sh         API 演示请求
-  smoke.py        端到端冒烟（31 项断言）
+  demo.sh         API 演示请求（含同名不同内容样例混跑）
+  smoke.py        端到端冒烟（56 项断言）
 Dockerfile / docker-compose.yml / requirements.txt
 ```
 
@@ -154,4 +221,9 @@ Dockerfile / docker-compose.yml / requirements.txt
   compose 已做静态校验（YAML 语法、关键字段），应用在容器外以相同命令实测通过。
 - 调度是“正确优先”的贪心策略，未做启动次数最优化（极端依赖交错下可能多重启
   几次服务，回包中的 `service_starts` 如实反映）。
+- 样例内容经命令行 `--object` 传给替身进程，故限制 ≤ 64 KiB；如需更大样例，
+  可改为经 stdin/临时文件传递。
+- 样例专属替身不做跨样例复用（每条样例一对实例），靠“空闲回收 + 带原样例
+  重启”周转进程位；故障注入按服务类型作用于共享与专属实例，暂不支持只针对
+  某一个专属实例注入。
 - 历史批次仅存内存，重启即清空。
